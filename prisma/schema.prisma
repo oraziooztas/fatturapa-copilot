@@ -1,0 +1,264 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// === USERS & AUTH ===
+
+model User {
+  id            String   @id @default(uuid())
+  email         String   @unique
+  passwordHash  String?
+  emailVerified Boolean  @default(false)
+  name          String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  memberships     Membership[]
+  magicLinks      MagicLink[]
+  auditLogs       AuditLog[]
+  invoicesCreated Invoice[]    @relation("CreatedBy")
+  invoicesUpdated Invoice[]    @relation("UpdatedBy")
+}
+
+model MagicLink {
+  id        String    @id @default(uuid())
+  token     String    @unique
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+}
+
+// === ORGANIZATION & TEAM ===
+
+model Organization {
+  id   String @id @default(uuid())
+  name String
+
+  // Dati fiscali
+  vatNumber  String  // P.IVA
+  fiscalCode String? // CF (opzionale se P.IVA presente)
+
+  // Regime fiscale
+  regimeFiscale String // RF01 (ordinario) o RF19 (forfettario)
+
+  // Cassa previdenziale
+  cassaPrevidenzialeTipo String?  // TC01-TC22
+  cassaPrevAliquota      Decimal? @db.Decimal(5, 2)
+
+  // Ritenuta d'acconto
+  ritenutaAliquota Decimal? @db.Decimal(5, 2) // es. 20.00
+  ritenutaCausale  String? // A, B, C, ecc.
+
+  // Indirizzo
+  addressStreet   String
+  addressCity     String
+  addressProvince String @db.VarChar(2)
+  addressZip      String @db.VarChar(5)
+  addressCountry  String @default("IT")
+
+  // Pagamento
+  iban String? // Memorizzato (considerare encryption)
+
+  // Numerazione fatture
+  invoicePrefix  String?
+  invoiceFormat  String  @default("{prefix}{year}-{seq:03}")
+  nextInvoiceSeq Int     @default(1)
+
+  // Stripe
+  stripeCustomerId     String?
+  stripeSubscriptionId String?
+  subscriptionStatus   String    @default("trialing")
+  trialEndsAt          DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  memberships Membership[]
+  clients     Client[]
+  invoices    Invoice[]
+  invites     Invite[]
+  auditLogs   AuditLog[]
+}
+
+model Membership {
+  id             String       @id @default(uuid())
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  role           String       @default("member") // admin | member
+  joinedAt       DateTime     @default(now())
+
+  @@unique([userId, organizationId])
+}
+
+model Invite {
+  id             String       @id @default(uuid())
+  email          String
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invitedBy      String
+  token          String       @unique
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  createdAt      DateTime     @default(now())
+}
+
+// === CLIENTS ===
+
+model Client {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  businessName String  // Ragione sociale / Nome
+  vatNumber    String? // P.IVA (null se privato)
+  fiscalCode   String? // CF (obbligatorio se no P.IVA)
+
+  // Destinatario SDI
+  sdiCode String? @db.VarChar(7) // Codice destinatario
+  pec     String? // PEC (alternativa a SDI)
+
+  // Indirizzo
+  addressStreet   String
+  addressCity     String
+  addressProvince String @db.VarChar(2)
+  addressZip      String @db.VarChar(5)
+  addressCountry  String @default("IT")
+
+  // Tipo cliente (per logica B2B/B2C/PA)
+  clientType String @default("B2B") // B2B | B2C | PA
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime? // Soft delete
+
+  invoices Invoice[]
+
+  @@index([organizationId])
+}
+
+// === INVOICES ===
+
+model Invoice {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  clientId       String
+  client         Client       @relation(fields: [clientId], references: [id])
+
+  // Numerazione
+  invoiceNumber String
+  invoiceDate   DateTime @db.Date
+  dueDate       DateTime? @db.Date
+
+  // Tipo documento
+  tipoDocumento String @default("TD01")
+
+  // Stato
+  status String @default("draft") // draft | exported
+
+  // Pagamento
+  paymentMethod String @default("MP05") // MP05 = bonifico
+  paymentTerms  String @default("TP02") // TP02 = completo
+
+  // PA (opzionali)
+  cigCode String?
+  cupCode String?
+
+  // Sconto globale
+  globalDiscountPercent Decimal? @db.Decimal(5, 2)
+  globalDiscountAmount  Decimal? @db.Decimal(12, 2)
+
+  // Totali calcolati
+  subtotal       Decimal @db.Decimal(12, 2) // Somma righe
+  taxableAmount  Decimal @db.Decimal(12, 2) // Imponibile (dopo sconto globale)
+  vatAmount      Decimal @db.Decimal(12, 2) // Totale IVA
+  cassaAmount    Decimal @db.Decimal(12, 2) @default(0)
+  ritenutaAmount Decimal @db.Decimal(12, 2) @default(0)
+  bolloAmount    Decimal @db.Decimal(12, 2) @default(0) // Marca da bollo
+  discountAmount Decimal @db.Decimal(12, 2) @default(0)
+  total          Decimal @db.Decimal(12, 2) // Totale documento
+  netToPay       Decimal @db.Decimal(12, 2) // Netto a pagare
+
+  // Note
+  notes String?
+
+  // XML generato (cache)
+  xmlContent  String?
+  xmlFilename String?
+  exportedAt  DateTime?
+
+  // Audit
+  createdById String
+  createdBy   User    @relation("CreatedBy", fields: [createdById], references: [id])
+  updatedById String?
+  updatedBy   User?   @relation("UpdatedBy", fields: [updatedById], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  lineItems InvoiceLineItem[]
+
+  @@unique([organizationId, invoiceNumber])
+  @@index([organizationId])
+  @@index([clientId])
+  @@index([status])
+}
+
+model InvoiceLineItem {
+  id        String  @id @default(uuid())
+  invoiceId String
+  invoice   Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  lineNumber  Int
+  description String
+  quantity    Decimal @db.Decimal(10, 4)
+  unitPrice   Decimal @db.Decimal(12, 4)
+  unit        String? // ore, pz, giorno, ecc.
+
+  // IVA
+  vatRate   Decimal @db.Decimal(5, 2) // 22.00, 10.00, 4.00, 0.00
+  vatNature String? // N1-N7 (natura esenzione se IVA=0)
+
+  // Sconto riga
+  discountPercent Decimal? @db.Decimal(5, 2)
+  discountAmount  Decimal? @db.Decimal(12, 2)
+
+  // Totale riga
+  lineTotal Decimal @db.Decimal(12, 2)
+
+  createdAt DateTime @default(now())
+
+  @@index([invoiceId])
+}
+
+// === AUDIT ===
+
+model AuditLog {
+  id             String       @id @default(uuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id])
+
+  action     String // create | update | delete | export | download
+  entityType String // invoice | client | organization
+  entityId   String
+  changes    Json? // { before: {...}, after: {...} }
+
+  ipAddress String?
+  userAgent String?
+
+  createdAt DateTime @default(now())
+
+  @@index([organizationId])
+  @@index([entityType, entityId])
+}
